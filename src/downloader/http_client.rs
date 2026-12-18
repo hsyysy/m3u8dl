@@ -87,8 +87,12 @@ impl HttpClient {
             header_map.insert(name, val);
         }
 
+        let request_timeout = Duration::from_secs(args.http_request_timeout);
         let mut builder = ClientBuilder::new()
-            .timeout(Duration::from_secs(args.http_request_timeout))
+            // 超时按连接/单次读取计算，而不是整次请求总时长：
+            // 较大的慢速分片只要持续有数据返回就不应被总超时中断
+            .connect_timeout(request_timeout)
+            .read_timeout(request_timeout)
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(10)
             .default_headers(header_map);
@@ -545,5 +549,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(part.as_ref(), b"ell");
+    }
+
+    #[tokio::test]
+    async fn test_read_timeout_allows_slow_progressing_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            // 总传输时间超过 1 秒，但每次读取间隔都小于读超时
+            for _ in 0..5 {
+                socket.write_all(b"ab").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+        });
+
+        let args = args_with(&["--http-request-timeout", "1", "--use-system-proxy", "false"]);
+        let client = HttpClient::new(&args).await.unwrap();
+        let data = client
+            .fetch_bytes(&format!("http://{}/slow.ts", addr))
+            .await
+            .unwrap();
+        assert_eq!(data.as_ref(), b"ababababab");
+        server.await.unwrap();
     }
 }
