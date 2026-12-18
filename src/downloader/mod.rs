@@ -3418,10 +3418,7 @@ fn streams_track_compatible(a: &StreamSpec, b: &StreamSpec) -> bool {
             return false;
         }
     }
-    if a.role.is_some() && b.role.is_some() && a.role != b.role {
-        return false;
-    }
-    true
+    !(a.role.is_some() && b.role.is_some() && a.role != b.role)
 }
 
 /// 将按 Period 选出的同轨道流按顺序合并为一个流（Playlist.media_parts 依次追加）
@@ -4449,8 +4446,9 @@ mod tests {
             let mut data = plain.to_vec();
             data.extend(std::iter::repeat_n(pad as u8, pad));
             let mut prev = *aes::cipher::generic_array::GenericArray::from_slice(iv);
-            for chunk in data.chunks_exact_mut(16) {
-                let block = aes::cipher::generic_array::GenericArray::from_mut_slice(chunk);
+            for chunk in data.as_chunks_mut::<16>().0 {
+                let block =
+                    aes::cipher::generic_array::GenericArray::from_mut_slice(&mut chunk[..]);
                 for (b, p) in block.iter_mut().zip(prev.iter()) {
                     *b ^= p;
                 }
@@ -5237,8 +5235,9 @@ mod tests {
             let mut data = plain.to_vec();
             data.extend(std::iter::repeat_n(pad as u8, pad));
             let mut prev = *aes::cipher::generic_array::GenericArray::from_slice(iv);
-            for chunk in data.chunks_exact_mut(16) {
-                let block = aes::cipher::generic_array::GenericArray::from_mut_slice(chunk);
+            for chunk in data.as_chunks_mut::<16>().0 {
+                let block =
+                    aes::cipher::generic_array::GenericArray::from_mut_slice(&mut chunk[..]);
                 for (b, p) in block.iter_mut().zip(prev.iter()) {
                     *b ^= p;
                 }
@@ -6028,8 +6027,9 @@ mod tests {
             let mut data = plain.to_vec();
             data.extend(std::iter::repeat_n(pad as u8, pad));
             let mut prev = *aes::cipher::generic_array::GenericArray::from_slice(iv);
-            for chunk in data.chunks_exact_mut(16) {
-                let block = aes::cipher::generic_array::GenericArray::from_mut_slice(chunk);
+            for chunk in data.as_chunks_mut::<16>().0 {
+                let block =
+                    aes::cipher::generic_array::GenericArray::from_mut_slice(&mut chunk[..]);
                 for (b, p) in block.iter_mut().zip(prev.iter()) {
                     *b ^= p;
                 }
@@ -10084,8 +10084,10 @@ video.m3u8\n",
         assert!(pcm.status.success());
         let samples: Vec<i16> = pcm
             .stdout
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
             .collect();
         let first = estimate_audio_frequency(&samples[4800..24000], 48000);
         let second = estimate_audio_frequency(&samples[120000..168000], 48000);
@@ -10291,8 +10293,10 @@ video.m3u8\n",
             assert!(pcm.status.success());
             let samples: Vec<i16> = pcm
                 .stdout
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
                 .collect();
             if expect_len > 3.0 {
                 let first = estimate_audio_frequency(&samples[4800..24000], 48000);
@@ -10637,8 +10641,10 @@ video.m3u8\n",
                     .unwrap();
                 let samples: Vec<i16> = pcm
                     .stdout
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b))
                     .collect();
                 (video_dur, audio_dur, samples)
             }

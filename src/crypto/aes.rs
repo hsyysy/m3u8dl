@@ -27,8 +27,8 @@ pub fn decrypt_cbc(data: &Bytes, key: &[u8], iv: &[u8]) -> Result<Bytes> {
 
     // CBC模式解密
     let mut prev_block = *iv_arr;
-    for chunk in buffer.chunks_exact_mut(16) {
-        let block = GenericArray::from_mut_slice(chunk);
+    for chunk in buffer.as_chunks_mut::<16>().0 {
+        let block = GenericArray::from_mut_slice(&mut chunk[..]);
         let temp = *block;
         cipher.decrypt_block(block);
         // XOR with previous ciphertext block (or IV for first block)
@@ -62,8 +62,8 @@ pub fn decrypt_ecb(data: &Bytes, key: &[u8]) -> Result<Bytes> {
     let mut buffer = data.to_vec();
 
     // 解密每个块
-    for chunk in buffer.chunks_exact_mut(16) {
-        let block = GenericArray::from_mut_slice(chunk);
+    for chunk in buffer.as_chunks_mut::<16>().0 {
+        let block = GenericArray::from_mut_slice(&mut chunk[..]);
         cipher.decrypt_block(block);
     }
 
@@ -167,8 +167,8 @@ mod tests {
         let mut data = plain.to_vec();
         data.extend(std::iter::repeat_n(pad as u8, pad));
         let mut prev = GenericArray::clone_from_slice(iv);
-        for chunk in data.chunks_exact_mut(16) {
-            let block = GenericArray::from_mut_slice(chunk);
+        for chunk in data.as_chunks_mut::<16>().0 {
+            let block = GenericArray::from_mut_slice(&mut chunk[..]);
             for (b, p) in block.iter_mut().zip(prev.iter()) {
                 *b ^= p;
             }

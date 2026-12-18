@@ -39,7 +39,7 @@
 cargo build --release --locked
 ```
 
-生成的可执行文件位于 `target/release/m3u8dl`（Windows 为 `m3u8dl.exe`）。
+构建完成后可在 Cargo 的输出目录获取 `m3u8dl` 可执行文件（Windows 为 `m3u8dl.exe`）。
 
 ## 使用示例
 
