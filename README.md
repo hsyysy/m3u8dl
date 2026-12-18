@@ -63,10 +63,6 @@ m3u8dl "https://example.com/master.m3u8" --auto-select --custom-range 00:10-01:0
 m3u8dl --help
 ```
 
-## 发布文件
-
-GitHub Actions 会自动执行格式化、Clippy、测试与多平台构建；推送 `v*` 标签后会创建 Release 并附带各平台构建产物。
-
 ## 许可证
 
 本项目沿用原项目的 MIT 许可证，详见 [Cargo.toml](Cargo.toml)。
