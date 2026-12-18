@@ -55,9 +55,12 @@ impl ProgressReporter {
             bar.inc(1);
 
             if success {
-                bar.set_message(format!("已下载 {} 字节", bytesize::ByteSize(bytes)));
+                bar.set_message(format!("已下载 {}", bytesize::ByteSize(self.downloaded)));
             } else {
-                bar.set_message("失败".to_string());
+                bar.set_message(format!(
+                    "已下载 {}（最近分片失败）",
+                    bytesize::ByteSize(self.downloaded)
+                ));
             }
         }
     }
