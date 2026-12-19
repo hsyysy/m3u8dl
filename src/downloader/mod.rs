@@ -11713,6 +11713,33 @@ video.m3u8\n",
         assert!(status.success());
         std::fs::copy(media.join("base.ts"), media.join("seg000.ts")).unwrap();
         std::fs::copy(media.join("base.ts"), media.join("seg001.ts")).unwrap();
+        // 以实际生成的源分片轨道数为基准，兼容不同 FFmpeg 版本的 TS 复用行为
+        let probe_stream_types = |file: std::path::PathBuf| async move {
+            let probe = tokio::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&file)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                probe.status.success(),
+                "ffprobe 无法识别 {}",
+                file.display()
+            );
+            String::from_utf8_lossy(&probe.stdout).into_owned()
+        };
+        let base_text = probe_stream_types(media.join("base.ts")).await;
+        let expected_video = base_text.lines().filter(|l| l.trim() == "video").count();
+        let expected_audio = base_text.lines().filter(|l| l.trim() == "audio").count();
+        assert!(expected_video >= 1, "源分片缺少视频轨: {}", base_text);
+        assert!(expected_audio >= 2, "源分片缺少多音轨: {}", base_text);
         let single_playlist = media.join("single.m3u8");
         std::fs::write(
             &single_playlist,
@@ -11756,25 +11783,11 @@ video.m3u8\n",
                 Downloader::new(args).await.unwrap().run().await.unwrap();
                 let output = out.join(format!("{}.ts", name));
                 assert!(output.exists(), "{}: 缺少输出 {}", tag, output.display());
-                let probe = tokio::process::Command::new("ffprobe")
-                    .args([
-                        "-v",
-                        "error",
-                        "-show_entries",
-                        "stream=codec_type",
-                        "-of",
-                        "csv=p=0",
-                    ])
-                    .arg(&output)
-                    .output()
-                    .await
-                    .unwrap();
-                assert!(probe.status.success(), "{}: ffprobe 无法识别输出", tag);
-                let text = String::from_utf8_lossy(&probe.stdout);
+                let text = probe_stream_types(output).await;
                 let video = text.lines().filter(|l| l.trim() == "video").count();
                 let audio = text.lines().filter(|l| l.trim() == "audio").count();
-                assert_eq!(video, 1, "{}: {}", tag, text);
-                assert_eq!(audio, 2, "{}: 多音轨丢失: {}", tag, text);
+                assert_eq!(video, expected_video, "{}: {}", tag, text);
+                assert_eq!(audio, expected_audio, "{}: 多音轨丢失: {}", tag, text);
             }
         }
     }
