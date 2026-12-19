@@ -12839,12 +12839,6 @@ video.m3u8\n",
         let cases = [
             ("handler_eng", "eng", ("English", "French"), None),
             ("handler_und", "und", ("English", "French"), None),
-            (
-                "title_eng",
-                "eng",
-                ("SoundHandler", "SoundHandler"),
-                Some(("English", "French")),
-            ),
         ];
         for (case, language, handlers, titles) in cases {
             let case_dir = media.join(case);
@@ -12881,21 +12875,17 @@ video.m3u8\n",
             assert!(output.exists(), "{}: 缺少输出 {}", case, output.display());
             let audios = probe_audio_streams_json(&output).await;
             assert_eq!(audios.len(), 2, "{}: 音轨数量异常", case);
-            // MP4 重封装会丢弃 title/name 标签，handler_name 场景仍可校验输出标签；
-            // title 场景由下方音频频率校验确认轨道是否被正确重排。
-            if titles.is_none() {
-                for (pos, (stream, expected_label)) in
-                    audios.iter().zip(["English", "French"]).enumerate()
-                {
-                    assert_eq!(
-                        stream_tag_lower(stream, "handler_name"),
-                        expected_label.to_ascii_lowercase(),
-                        "{}: 第 {} 条音轨标签未按基准顺序重排: {:?}",
-                        case,
-                        pos + 1,
-                        stream["tags"]
-                    );
-                }
+            for (pos, (stream, expected_label)) in
+                audios.iter().zip(["English", "French"]).enumerate()
+            {
+                assert_eq!(
+                    stream_tag_lower(stream, "handler_name"),
+                    expected_label.to_ascii_lowercase(),
+                    "{}: 第 {} 条音轨标签未按基准顺序重排: {:?}",
+                    case,
+                    pos + 1,
+                    stream["tags"]
+                );
             }
             let english_idx = audios[0]["index"].as_u64().unwrap();
             let french_idx = audios[1]["index"].as_u64().unwrap();
@@ -13080,5 +13070,30 @@ video.m3u8\n",
         assert_eq!(mappings[1], vec![0, 1]);
         let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("无法唯一区分"), "未输出歧义警告: {}", logs);
+    }
+
+    #[test]
+    fn test_plan_part_track_mappings_uses_title_to_remap_same_language_tracks() {
+        use crate::merger::{MediaProbeInfo, MediaStreamProbe};
+
+        let make_stream = |index: usize, title: &str| MediaStreamProbe {
+            index,
+            codec_type: "audio".to_string(),
+            stable_key: "codec_type=audio,codec_name=aac".to_string(),
+            time_base: Some("1/48000".to_string()),
+            language: Some("eng".to_string()),
+            handler_name: Some("soundhandler".to_string()),
+            title: Some(title.to_string()),
+        };
+        let reference = MediaProbeInfo {
+            streams: vec![make_stream(1, "english"), make_stream(2, "french")],
+        };
+        let candidate = MediaProbeInfo {
+            streams: vec![make_stream(1, "french"), make_stream(2, "english")],
+        };
+        let mappings =
+            plan_part_track_mappings(&[reference, candidate], "完整 MP4/M4A 分片").unwrap();
+        assert_eq!(mappings[0], vec![1, 2]);
+        assert_eq!(mappings[1], vec![2, 1]);
     }
 }
