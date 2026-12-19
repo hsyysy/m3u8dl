@@ -2617,14 +2617,19 @@ impl Downloader {
                         }
                     }
                     let original_first = probes[0].clone();
-                    for probe in probes.iter().skip(1) {
-                        if !original_first.content_matches(probe) {
+                    let stream_maps = match plan_part_track_mappings(
+                        &probes,
+                        "多 Period/多初始化段(EXT-X-MAP)",
+                    ) {
+                        Ok(maps) => maps,
+                        Err(e) => {
                             cleanup_pending_placeholders(&output_paths, idx).await;
                             return Err(anyhow!(
-                                "多 Period/多初始化段(EXT-X-MAP)各部分编码/轨道参数不兼容，无法安全拼接为单个文件"
+                                "多 Period/多初始化段(EXT-X-MAP)各部分不兼容，无法安全拼接为单个文件: {}",
+                                e
                             ));
                         }
-                    }
+                    };
 
                     let target_timescale = original_first.video_timescale();
                     // 无论 time_base 是否一致，都无损重新封装每个部分：
@@ -2635,7 +2640,12 @@ impl Downloader {
                     for (i, part_file) in standalone_parts.iter().enumerate() {
                         let normalized = stream_dir.join(format!("normalized_part_{}.{}", i, ext));
                         if let Err(e) = probe_merger
-                            .normalize_media_part(part_file, &normalized, target_timescale)
+                            .normalize_media_part_with_map(
+                                part_file,
+                                &normalized,
+                                target_timescale,
+                                Some(&stream_maps[i]),
+                            )
                             .await
                         {
                             cleanup_pending_placeholders(&output_paths, idx).await;
@@ -2812,63 +2822,8 @@ impl Downloader {
                         }
                     }
                     let original_first = probes[0].clone();
-                    // 以首个分片的轨道顺序为目标，为每个分片生成显式 FFmpeg stream 映射。
-                    // 轨道顺序变化但语言/编码标签可唯一匹配时重排；无法可靠匹配时拒绝合并。
-                    let mut stream_maps: Vec<Vec<usize>> = Vec::with_capacity(probes.len());
-                    stream_maps.push(
-                        original_first
-                            .streams
-                            .iter()
-                            .map(|stream| stream.index)
-                            .collect(),
-                    );
-                    for (i, probe) in probes.iter().enumerate().skip(1) {
-                        if probe.streams.len() != original_first.streams.len() {
-                            return Err(anyhow!(
-                                "完整 MP4/M4A 分片轨道数量或编码参数不兼容（第 {} 个分片轨道数量与第 1 个不一致），拒绝合并",
-                                i + 1
-                            ));
-                        }
-                        let positional_match = original_first
-                            .streams
-                            .iter()
-                            .zip(&probe.streams)
-                            .all(|(target, candidate)| target.same_track_identity(candidate));
-                        if positional_match {
-                            // 顺序完全一致时直接按位置映射（允许无语言标签的多个同参数轨道）
-                            stream_maps.push(
-                                probe.streams.iter().map(|stream| stream.index).collect(),
-                            );
-                            continue;
-                        }
-                        let mut mapping = Vec::with_capacity(original_first.streams.len());
-                        let mut used_positions = HashSet::new();
-                        for (target_pos, target) in original_first.streams.iter().enumerate() {
-                            let matches: Vec<usize> = probe
-                                .streams
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, candidate)| target.same_track_identity(candidate))
-                                .map(|(pos, _)| pos)
-                                .collect();
-                            if matches.len() != 1 {
-                                return Err(anyhow!(
-                                    "完整 MP4/M4A 分片轨道参数或顺序不兼容（第 {} 个分片第 {} 条轨道无法可靠匹配），拒绝合并",
-                                    i + 1,
-                                    target_pos + 1
-                                ));
-                            }
-                            let pos = matches[0];
-                            if !used_positions.insert(pos) {
-                                return Err(anyhow!(
-                                    "完整 MP4/M4A 分片轨道顺序不兼容（第 {} 个分片存在重复匹配），拒绝合并",
-                                    i + 1
-                                ));
-                            }
-                            mapping.push(probe.streams[pos].index);
-                        }
-                        stream_maps.push(mapping);
-                    }
+                    let stream_maps =
+                        plan_part_track_mappings(&probes, "完整 MP4/M4A 分片")?;
 
                     let ext = output_path
                         .extension()
@@ -3883,6 +3838,205 @@ fn compute_subtitle_media_intervals(
         output_cursor += (source_end - source_start).max(0.0);
     }
     Some(intervals)
+}
+
+/// 为多个待拼接媒体部分规划显式轨道映射。
+///
+/// 以第一个部分（或分片）的轨道顺序为基准，优先使用完整轨道身份
+/// （类型/编码参数/语言/handler_name/标题）做唯一匹配；辅助标签缺失或相同导致
+/// 无法唯一区分时回退为位置顺序并输出警告，避免静默串轨。
+fn plan_part_track_mappings(
+    probes: &[crate::merger::MediaProbeInfo],
+    context: &str,
+) -> Result<Vec<Vec<usize>>> {
+    let Some(reference) = probes.first() else {
+        return Err(anyhow!("{}没有可校验的媒体轨道信息", context));
+    };
+    let mut mappings = Vec::with_capacity(probes.len());
+    mappings.push(
+        reference
+            .streams
+            .iter()
+            .map(|stream| stream.index)
+            .collect(),
+    );
+
+    let base_key = |stream: &crate::merger::MediaStreamProbe| {
+        format!(
+            "{}|{}|{}",
+            stream.codec_type,
+            stream.stable_key,
+            stream.language.as_deref().unwrap_or("")
+        )
+    };
+    let mut reference_keys: Vec<String> = reference.streams.iter().map(base_key).collect();
+    reference_keys.sort();
+
+    for (part_idx, probe) in probes.iter().enumerate().skip(1) {
+        if probe.streams.len() != reference.streams.len() {
+            return Err(anyhow!(
+                "{}第 {} 个部分轨道数量不兼容（{} 条，第 1 个部分为 {} 条），拒绝合并",
+                context,
+                part_idx + 1,
+                probe.streams.len(),
+                reference.streams.len()
+            ));
+        }
+        let mut probe_keys: Vec<String> = probe.streams.iter().map(base_key).collect();
+        probe_keys.sort();
+        if probe_keys != reference_keys {
+            return Err(anyhow!(
+                "{}第 {} 个部分轨道类型、编码参数或语言不兼容，拒绝合并",
+                context,
+                part_idx + 1
+            ));
+        }
+
+        let stream_count = reference.streams.len();
+        let mut used = vec![false; probe.streams.len()];
+        let mut assigned: Vec<Option<usize>> = vec![None; stream_count];
+
+        // 参考部分自身存在完全相同的轨道身份时，缺少可将它们区分开的标签，
+        // 不能依赖候选部分的唯一精确匹配为其分配顺序，否则可能静默串轨。
+        let mut ambiguous_reference = vec![false; stream_count];
+        for i in 0..stream_count {
+            for j in (i + 1)..stream_count {
+                if reference.streams[i].same_track_identity(&reference.streams[j]) {
+                    ambiguous_reference[i] = true;
+                    ambiguous_reference[j] = true;
+                }
+            }
+        }
+
+        // 第一阶段：全局锁定能够唯一精确匹配的轨道（参考与候选均唯一），
+        // 避免前面的模糊匹配提前占用后面可以精确匹配的候选轨道。
+        loop {
+            let mut exact_matches: Vec<Vec<usize>> = vec![Vec::new(); stream_count];
+            let mut candidate_targets: Vec<Vec<usize>> = vec![Vec::new(); stream_count];
+            for (target_pos, target) in reference.streams.iter().enumerate() {
+                if assigned[target_pos].is_some() || ambiguous_reference[target_pos] {
+                    continue;
+                }
+                for (pos, candidate) in probe.streams.iter().enumerate() {
+                    if !used[pos] && target.same_track_identity(candidate) {
+                        exact_matches[target_pos].push(pos);
+                        candidate_targets[pos].push(target_pos);
+                    }
+                }
+            }
+            let mut locked_any = false;
+            for (target_pos, matches) in exact_matches.iter().enumerate() {
+                if matches.len() != 1 {
+                    continue;
+                }
+                let candidate_pos = matches[0];
+                if candidate_targets[candidate_pos].len() == 1 {
+                    assigned[target_pos] = Some(candidate_pos);
+                    used[candidate_pos] = true;
+                    locked_any = true;
+                }
+            }
+            if !locked_any {
+                break;
+            }
+        }
+
+        let mut ambiguous_positions = Vec::new();
+
+        // 第二阶段：先处理参考身份唯一的剩余轨道，仍优先精确匹配；仅剩一条兼容
+        // 候选时按唯一剩余项匹配，存在多条无法区分的候选时才按位置回退并警告。
+        for target_pos in 0..stream_count {
+            if ambiguous_reference[target_pos] || assigned[target_pos].is_some() {
+                continue;
+            }
+            let target = &reference.streams[target_pos];
+            let exact_matches: Vec<usize> = probe
+                .streams
+                .iter()
+                .enumerate()
+                .filter(|(pos, candidate)| !used[*pos] && target.same_track_identity(candidate))
+                .map(|(pos, _)| pos)
+                .collect();
+            let (chosen, ambiguous) = if exact_matches.len() == 1 {
+                (exact_matches[0], false)
+            } else if exact_matches.len() > 1 {
+                (exact_matches[0], true)
+            } else {
+                let content_matches: Vec<usize> = probe
+                    .streams
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, candidate)| !used[*pos] && target.same_track_content(candidate))
+                    .map(|(pos, _)| pos)
+                    .collect();
+                match content_matches.as_slice() {
+                    [] => {
+                        return Err(anyhow!(
+                            "{}第 {} 个部分第 {} 条轨道不兼容或无法匹配，拒绝合并",
+                            context,
+                            part_idx + 1,
+                            target_pos + 1
+                        ));
+                    }
+                    [only] => (*only, false),
+                    _ => (content_matches[0], true),
+                }
+            };
+            if ambiguous {
+                ambiguous_positions.push(target_pos + 1);
+            }
+            assigned[target_pos] = Some(chosen);
+            used[chosen] = true;
+        }
+
+        // 最后处理参考身份本身重复的轨道：只能按剩余兼容候选的位置顺序匹配并警告。
+        for target_pos in 0..stream_count {
+            if !ambiguous_reference[target_pos] || assigned[target_pos].is_some() {
+                continue;
+            }
+            let target = &reference.streams[target_pos];
+            let Some(chosen) = probe
+                .streams
+                .iter()
+                .enumerate()
+                .find(|(pos, candidate)| !used[*pos] && target.same_track_content(candidate))
+                .map(|(pos, _)| pos)
+            else {
+                return Err(anyhow!(
+                    "{}第 {} 个部分第 {} 条轨道不兼容或无法匹配，拒绝合并",
+                    context,
+                    part_idx + 1,
+                    target_pos + 1
+                ));
+            };
+            assigned[target_pos] = Some(chosen);
+            used[chosen] = true;
+            ambiguous_positions.push(target_pos + 1);
+        }
+
+        let mut mapping = Vec::with_capacity(stream_count);
+        for (target_pos, chosen) in assigned.iter().enumerate() {
+            let chosen = chosen.ok_or_else(|| {
+                anyhow!(
+                    "{}第 {} 个部分第 {} 条轨道未能完成匹配，拒绝合并",
+                    context,
+                    part_idx + 1,
+                    target_pos + 1
+                )
+            })?;
+            mapping.push(probe.streams[chosen].index);
+        }
+        if !ambiguous_positions.is_empty() {
+            warn!(
+                "{}第 {} 个部分存在无法唯一区分的轨道（第 {:?} 条轨道在参考/候选部分中的类型、编码、语言、handler_name、标题不足以唯一识别），将按位置顺序匹配，可能无法保证轨道语义顺序",
+                context,
+                part_idx + 1,
+                ambiguous_positions
+            );
+        }
+        mappings.push(mapping);
+    }
+    Ok(mappings)
 }
 
 /// 判断多个输入分片是否均为独立的完整 ISO BMFF (MP4/M4A) 文件
@@ -10181,6 +10335,167 @@ video.m3u8\n",
         crossings as f64 * sample_rate as f64 / (2.0 * samples.len() as f64)
     }
 
+    async fn create_two_audio_mp4_fixture(
+        path: &std::path::Path,
+        languages: (&str, &str),
+        swapped: bool,
+        handlers: (&str, &str),
+        titles: Option<(&str, &str)>,
+    ) {
+        let mut command = tokio::process::Command::new("ffmpeg");
+        command.args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-t",
+            "2",
+            "-map",
+            "0:v",
+        ]);
+        if swapped {
+            command.args(["-map", "2:a", "-map", "1:a"]);
+        } else {
+            command.args(["-map", "1:a", "-map", "2:a"]);
+        }
+        command.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+        ]);
+        // 轨道逻辑身份跟随音频内容：English=440Hz，French=880Hz
+        let english = (languages.0, handlers.0, titles.map(|t| t.0));
+        let french = (languages.1, handlers.1, titles.map(|t| t.1));
+        let audio_meta = if swapped {
+            [french, english]
+        } else {
+            [english, french]
+        };
+        for (idx, (language, handler, title)) in audio_meta.into_iter().enumerate() {
+            command
+                .arg(format!("-metadata:s:a:{}", idx))
+                .arg(format!("language={}", language));
+            if !handler.is_empty() {
+                command
+                    .arg(format!("-metadata:s:a:{}", idx))
+                    .arg(format!("handler_name={}", handler));
+            }
+            if let Some(title) = title {
+                command
+                    .arg(format!("-metadata:s:a:{}", idx))
+                    .arg(format!("title={}", title));
+            }
+        }
+        let output = command.arg(path).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "生成双音轨 MP4 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn decode_audio_stream_samples(path: &std::path::Path, stream_index: u64) -> Vec<i16> {
+        let map_arg = format!("0:{}", stream_index);
+        let output = tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-map", &map_arg, "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "解码音轨失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect()
+    }
+
+    async fn probe_audio_streams_json(output: &std::path::Path) -> Vec<serde_json::Value> {
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type:stream_tags=language,handler_name,name,title",
+                "-of",
+                "json",
+            ])
+            .arg(output)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "ffprobe 无法识别输出: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        json["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|stream| stream["codec_type"].as_str() == Some("audio"))
+            .cloned()
+            .collect()
+    }
+
+    fn stream_tag_lower(stream: &serde_json::Value, key: &str) -> String {
+        stream["tags"][key]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    async fn assert_audio_track_frequency(
+        output: &std::path::Path,
+        stream_index: u64,
+        expected_freq: f64,
+        context: &str,
+    ) {
+        let samples = decode_audio_stream_samples(output, stream_index).await;
+        let first = estimate_audio_frequency(&samples[4800..24000], 48000);
+        let second = estimate_audio_frequency(&samples[120000..168000], 48000);
+        assert!(
+            (first - expected_freq).abs() < 40.0,
+            "{} first={}",
+            context,
+            first
+        );
+        assert!(
+            (second - expected_freq).abs() < 60.0,
+            "{} second={} (音轨串轨)",
+            context,
+            second
+        );
+    }
+
     #[tokio::test]
     async fn test_video_ad_filter_trims_independent_audio_ranges() {
         use clap::Parser;
@@ -12508,5 +12823,262 @@ video.m3u8\n",
                 second
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_complete_mp4_remaps_same_language_tracks_by_metadata() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+
+        let cases = [
+            ("handler_eng", "eng", ("English", "French"), None),
+            ("handler_und", "und", ("English", "French"), None),
+            (
+                "title_eng",
+                "eng",
+                ("SoundHandler", "SoundHandler"),
+                Some(("English", "French")),
+            ),
+        ];
+        for (case, language, handlers, titles) in cases {
+            let case_dir = media.join(case);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let seg1 = case_dir.join("seg1.mp4");
+            let seg2 = case_dir.join("seg2.mp4");
+            create_two_audio_mp4_fixture(&seg1, (language, language), false, handlers, titles)
+                .await;
+            create_two_audio_mp4_fixture(&seg2, (language, language), true, handlers, titles).await;
+            let manifest = case_dir.join("same.m3u8");
+            std::fs::write(
+                &manifest,
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg1.mp4\n#EXTINF:2,\nseg2.mp4\n#EXT-X-ENDLIST\n",
+            )
+            .unwrap();
+
+            let out = root.join(format!("out_{}", case));
+            let args = Args::parse_from([
+                "m3u8dl",
+                manifest.to_str().unwrap(),
+                "--auto-select",
+                "--use-system-proxy",
+                "false",
+                "--save-dir",
+                out.to_str().unwrap(),
+                "--tmp-dir",
+                root.join(format!("tmp_{}", case)).to_str().unwrap(),
+                "--write-meta-json",
+                "false",
+                "--no-log",
+            ]);
+            Downloader::new(args).await.unwrap().run().await.unwrap();
+            let output = out.join("same.mp4");
+            assert!(output.exists(), "{}: 缺少输出 {}", case, output.display());
+            let audios = probe_audio_streams_json(&output).await;
+            assert_eq!(audios.len(), 2, "{}: 音轨数量异常", case);
+            // MP4 重封装会丢弃 title/name 标签，handler_name 场景仍可校验输出标签；
+            // title 场景由下方音频频率校验确认轨道是否被正确重排。
+            if titles.is_none() {
+                for (pos, (stream, expected_label)) in
+                    audios.iter().zip(["English", "French"]).enumerate()
+                {
+                    assert_eq!(
+                        stream_tag_lower(stream, "handler_name"),
+                        expected_label.to_ascii_lowercase(),
+                        "{}: 第 {} 条音轨标签未按基准顺序重排: {:?}",
+                        case,
+                        pos + 1,
+                        stream["tags"]
+                    );
+                }
+            }
+            let english_idx = audios[0]["index"].as_u64().unwrap();
+            let french_idx = audios[1]["index"].as_u64().unwrap();
+            assert_audio_track_frequency(&output, english_idx, 440.0, &format!("{} English", case))
+                .await;
+            assert_audio_track_frequency(&output, french_idx, 880.0, &format!("{} French", case))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_hls_discontinuity_remaps_reordered_language_audio_tracks() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let seg1 = media.join("seg1.mp4");
+        let seg2 = media.join("seg2.mp4");
+        create_two_audio_mp4_fixture(&seg1, ("eng", "fra"), false, ("English", "French"), None)
+            .await;
+        create_two_audio_mp4_fixture(&seg2, ("eng", "fra"), true, ("English", "French"), None)
+            .await;
+        let manifest = media.join("disc.m3u8");
+        std::fs::write(
+            &manifest,
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg1.mp4\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nseg2.mp4\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        let out = root.join("out");
+        let args = Args::parse_from([
+            "m3u8dl",
+            manifest.to_str().unwrap(),
+            "--auto-select",
+            "--use-system-proxy",
+            "false",
+            "--save-dir",
+            out.to_str().unwrap(),
+            "--tmp-dir",
+            root.join("tmp").to_str().unwrap(),
+            "--write-meta-json",
+            "false",
+            "--no-log",
+        ]);
+        Downloader::new(args).await.unwrap().run().await.unwrap();
+        let output = out.join("disc.mp4");
+        assert!(output.exists(), "缺少输出 {}", output.display());
+        let audios = probe_audio_streams_json(&output).await;
+        assert_eq!(audios.len(), 2, "DISCONTINUITY 合并后音轨数量异常");
+        assert_eq!(stream_tag_lower(&audios[0], "language"), "eng");
+        assert_eq!(stream_tag_lower(&audios[1], "language"), "fra");
+        assert_eq!(stream_tag_lower(&audios[0], "handler_name"), "english");
+        assert_eq!(stream_tag_lower(&audios[1], "handler_name"), "french");
+        let english_idx = audios[0]["index"].as_u64().unwrap();
+        let french_idx = audios[1]["index"].as_u64().unwrap();
+        assert_audio_track_frequency(&output, english_idx, 440.0, "discontinuity English").await;
+        assert_audio_track_frequency(&output, french_idx, 880.0, "discontinuity French").await;
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_remaps_audio_when_partial_metadata_missing() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (mode, discontinuity) in [("segments", false), ("discontinuity", true)] {
+            let media = root.join(format!("media_{}", mode));
+            std::fs::create_dir_all(&media).unwrap();
+            let seg1 = media.join("seg1.mp4");
+            let seg2 = media.join("seg2.mp4");
+            // 第一段：English=440Hz(handler English), French=880Hz(handler French)
+            create_two_audio_mp4_fixture(&seg1, ("eng", "eng"), false, ("English", "French"), None)
+                .await;
+            // 第二段交换顺序，并缺失 English 轨的 handler_name
+            create_two_audio_mp4_fixture(&seg2, ("eng", "eng"), true, ("", "French"), None).await;
+            let manifest = media.join("partial.m3u8");
+            let separator = if discontinuity {
+                "#EXT-X-DISCONTINUITY\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &manifest,
+                format!(
+                    "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg1.mp4\n{}#EXTINF:2,\nseg2.mp4\n#EXT-X-ENDLIST\n",
+                    separator
+                ),
+            )
+            .unwrap();
+            let out = root.join(format!("out_{}", mode));
+            let args = Args::parse_from([
+                "m3u8dl",
+                manifest.to_str().unwrap(),
+                "--auto-select",
+                "--use-system-proxy",
+                "false",
+                "--save-dir",
+                out.to_str().unwrap(),
+                "--tmp-dir",
+                root.join(format!("tmp_{}", mode)).to_str().unwrap(),
+                "--write-meta-json",
+                "false",
+                "--no-log",
+            ]);
+            Downloader::new(args).await.unwrap().run().await.unwrap();
+            let output = out.join("partial.mp4");
+            assert!(output.exists(), "{}: 缺少输出 {}", mode, output.display());
+            let audios = probe_audio_streams_json(&output).await;
+            assert_eq!(audios.len(), 2, "{}: 音轨数量异常", mode);
+            // 精确匹配 French 轨后，English 轨应通过剩余候选正确匹配
+            assert_eq!(stream_tag_lower(&audios[1], "handler_name"), "french");
+            let first_idx = audios[0]["index"].as_u64().unwrap();
+            let second_idx = audios[1]["index"].as_u64().unwrap();
+            assert_audio_track_frequency(&output, first_idx, 440.0, &format!("{} English", mode))
+                .await;
+            assert_audio_track_frequency(&output, second_idx, 880.0, &format!("{} French", mode))
+                .await;
+        }
+    }
+
+    #[test]
+    fn test_plan_part_track_mappings_warns_when_reference_identity_duplicated() {
+        use crate::merger::{MediaProbeInfo, MediaStreamProbe};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuffer {
+            type Writer = SharedWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedWriter(self.0.clone())
+            }
+        }
+
+        let make_stream = |index: usize, handler: Option<&str>| MediaStreamProbe {
+            index,
+            codec_type: "audio".to_string(),
+            stable_key: "codec_type=audio,codec_name=aac".to_string(),
+            time_base: Some("1/48000".to_string()),
+            language: Some("eng".to_string()),
+            handler_name: handler.map(str::to_string),
+            title: None,
+        };
+        // 参考分片两条音轨身份完全一致；候选分片顺序交换且仅一条有明确 handler_name
+        let reference = MediaProbeInfo {
+            streams: vec![
+                make_stream(0, Some("SoundHandler")),
+                make_stream(1, Some("SoundHandler")),
+            ],
+        };
+        let candidate = MediaProbeInfo {
+            streams: vec![
+                make_stream(0, Some("SoundHandler")),
+                make_stream(1, Some("English")),
+            ],
+        };
+        let buffer = SharedBuffer(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mappings =
+            plan_part_track_mappings(&[reference, candidate], "完整 MP4/M4A 分片").unwrap();
+        assert_eq!(mappings[1], vec![0, 1]);
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("无法唯一区分"), "未输出歧义警告: {}", logs);
     }
 }

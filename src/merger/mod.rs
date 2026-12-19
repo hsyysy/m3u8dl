@@ -35,14 +35,25 @@ pub struct MediaStreamProbe {
     pub time_base: Option<String>,
     /// 轨道语言标签（统一小写）
     pub language: Option<String>,
+    /// 轨道 handler_name 标签（统一小写），用于区分同语言多音轨
+    pub handler_name: Option<String>,
+    /// 轨道标题标签（统一小写，兼容 MP4 的 name 标签）
+    pub title: Option<String>,
 }
 
 impl MediaStreamProbe {
-    /// 判断两条轨道是否为同一逻辑轨道（轨道类型、编码参数、语言标签均一致）
-    pub fn same_track_identity(&self, other: &Self) -> bool {
+    /// 判断两条轨道的基础内容是否兼容（轨道类型、编码参数、语言标签）
+    pub fn same_track_content(&self, other: &Self) -> bool {
         self.codec_type == other.codec_type
             && self.stable_key == other.stable_key
             && self.language == other.language
+    }
+
+    /// 判断两条轨道是否为同一逻辑轨道（基础内容及 handler_name/标题等辅助标签均一致）
+    pub fn same_track_identity(&self, other: &Self) -> bool {
+        self.same_track_content(other)
+            && self.handler_name == other.handler_name
+            && self.title == other.title
     }
 }
 
@@ -60,7 +71,7 @@ impl MediaProbeInfo {
                 .streams
                 .iter()
                 .zip(&other.streams)
-                .all(|(a, b)| a.same_track_identity(b))
+                .all(|(a, b)| a.same_track_content(b))
     }
 
     pub fn time_bases_match(&self, other: &Self) -> bool {
@@ -424,7 +435,7 @@ impl StreamMerger {
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,channels,sample_rate,channel_layout,time_base:stream_tags=language",
+                "stream=codec_type,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,channels,sample_rate,channel_layout,time_base:stream_tags=language,handler_name,title,name",
                 "-of",
                 "json",
             ])
@@ -467,13 +478,18 @@ impl StreamMerger {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(position);
-            let language = obj
-                .get("tags")
-                .and_then(|v| v.as_object())
-                .and_then(|tags| tags.get("language"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
+            let tags = obj.get("tags").and_then(|v| v.as_object());
+            let read_tag = |keys: &[&str]| -> Option<String> {
+                keys.iter().find_map(|key| {
+                    tags.and_then(|tags| tags.get(*key))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                })
+            };
+            let language = read_tag(&["language"]);
+            let handler_name = read_tag(&["handler_name"]);
+            let title = read_tag(&["title", "name"]);
             let mut fields = Vec::new();
             for key in keys {
                 if let Some(value) = obj.get(key) {
@@ -504,6 +520,8 @@ impl StreamMerger {
                 stable_key: fields.join(","),
                 time_base,
                 language,
+                handler_name,
+                title,
             });
         }
         if probed_streams.is_empty() {
@@ -514,21 +532,12 @@ impl StreamMerger {
         }))
     }
 
-    /// 使用 ffmpeg 无损重新封装媒体部分：
-    /// - 统一轨道排列顺序（视频、音频、字幕）
+    /// 使用指定流映射无损重新封装媒体部分：
+    /// - 按 stream_map 统一轨道排列顺序（未提供时默认视频、音频、字幕）
     /// - 将起始时间戳归零（修复裁剪后残留原始偏移导致的拼接空洞）
     /// - 可选统一视频轨道 timescale
-    pub async fn normalize_media_part(
-        &self,
-        input: &Path,
-        output: &Path,
-        video_timescale: Option<u64>,
-    ) -> Result<()> {
-        self.normalize_media_part_with_map(input, output, video_timescale, None)
-            .await
-    }
-
-    /// 使用指定流映射无损重新封装；stream_map 为按输出顺序排列的输入绝对 stream index
+    ///
+    /// stream_map 为按输出顺序排列的输入绝对 stream index。
     pub async fn normalize_media_part_with_map(
         &self,
         input: &Path,
