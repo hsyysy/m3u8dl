@@ -10340,7 +10340,6 @@ video.m3u8\n",
         languages: (&str, &str),
         swapped: bool,
         handlers: (&str, &str),
-        titles: Option<(&str, &str)>,
     ) {
         let mut command = tokio::process::Command::new("ffmpeg");
         command.args([
@@ -10382,14 +10381,14 @@ video.m3u8\n",
             "64k",
         ]);
         // 轨道逻辑身份跟随音频内容：English=440Hz，French=880Hz
-        let english = (languages.0, handlers.0, titles.map(|t| t.0));
-        let french = (languages.1, handlers.1, titles.map(|t| t.1));
+        let english = (languages.0, handlers.0);
+        let french = (languages.1, handlers.1);
         let audio_meta = if swapped {
             [french, english]
         } else {
             [english, french]
         };
-        for (idx, (language, handler, title)) in audio_meta.into_iter().enumerate() {
+        for (idx, (language, handler)) in audio_meta.into_iter().enumerate() {
             command
                 .arg(format!("-metadata:s:a:{}", idx))
                 .arg(format!("language={}", language));
@@ -10397,11 +10396,6 @@ video.m3u8\n",
                 command
                     .arg(format!("-metadata:s:a:{}", idx))
                     .arg(format!("handler_name={}", handler));
-            }
-            if let Some(title) = title {
-                command
-                    .arg(format!("-metadata:s:a:{}", idx))
-                    .arg(format!("title={}", title));
             }
         }
         let output = command.arg(path).output().await.unwrap();
@@ -12837,17 +12831,16 @@ video.m3u8\n",
         std::fs::create_dir_all(&media).unwrap();
 
         let cases = [
-            ("handler_eng", "eng", ("English", "French"), None),
-            ("handler_und", "und", ("English", "French"), None),
+            ("handler_eng", "eng", ("English", "French")),
+            ("handler_und", "und", ("English", "French")),
         ];
-        for (case, language, handlers, titles) in cases {
+        for (case, language, handlers) in cases {
             let case_dir = media.join(case);
             std::fs::create_dir_all(&case_dir).unwrap();
             let seg1 = case_dir.join("seg1.mp4");
             let seg2 = case_dir.join("seg2.mp4");
-            create_two_audio_mp4_fixture(&seg1, (language, language), false, handlers, titles)
-                .await;
-            create_two_audio_mp4_fixture(&seg2, (language, language), true, handlers, titles).await;
+            create_two_audio_mp4_fixture(&seg1, (language, language), false, handlers).await;
+            create_two_audio_mp4_fixture(&seg2, (language, language), true, handlers).await;
             let manifest = case_dir.join("same.m3u8");
             std::fs::write(
                 &manifest,
@@ -12908,10 +12901,8 @@ video.m3u8\n",
         std::fs::create_dir_all(&media).unwrap();
         let seg1 = media.join("seg1.mp4");
         let seg2 = media.join("seg2.mp4");
-        create_two_audio_mp4_fixture(&seg1, ("eng", "fra"), false, ("English", "French"), None)
-            .await;
-        create_two_audio_mp4_fixture(&seg2, ("eng", "fra"), true, ("English", "French"), None)
-            .await;
+        create_two_audio_mp4_fixture(&seg1, ("eng", "fra"), false, ("English", "French")).await;
+        create_two_audio_mp4_fixture(&seg2, ("eng", "fra"), true, ("English", "French")).await;
         let manifest = media.join("disc.m3u8");
         std::fs::write(
             &manifest,
@@ -12962,10 +12953,9 @@ video.m3u8\n",
             let seg1 = media.join("seg1.mp4");
             let seg2 = media.join("seg2.mp4");
             // 第一段：English=440Hz(handler English), French=880Hz(handler French)
-            create_two_audio_mp4_fixture(&seg1, ("eng", "eng"), false, ("English", "French"), None)
-                .await;
+            create_two_audio_mp4_fixture(&seg1, ("eng", "eng"), false, ("English", "French")).await;
             // 第二段交换顺序，并缺失 English 轨的 handler_name
-            create_two_audio_mp4_fixture(&seg2, ("eng", "eng"), true, ("", "French"), None).await;
+            create_two_audio_mp4_fixture(&seg2, ("eng", "eng"), true, ("", "French")).await;
             let manifest = media.join("partial.m3u8");
             let separator = if discontinuity {
                 "#EXT-X-DISCONTINUITY\n"
