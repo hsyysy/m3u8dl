@@ -216,9 +216,13 @@ pub struct Args {
     #[arg(long)]
     pub binary_merge: bool,
 
-    /// 使用ffmpeg合并时，使用concat分离器而非concat协议
-    #[arg(long)]
+    /// 显式使用FFmpeg concat demuxer合并（与 --use-ffmpeg-concat-protocol 互斥）
+    #[arg(long, conflicts_with = "use_ffmpeg_concat_protocol")]
     pub use_ffmpeg_concat_demuxer: bool,
+
+    /// 显式使用FFmpeg concat协议合并（可能受命令行长度限制，与 --use-ffmpeg-concat-demuxer 互斥）
+    #[arg(long, conflicts_with = "use_ffmpeg_concat_demuxer")]
+    pub use_ffmpeg_concat_protocol: bool,
 
     /// 完成后删除临时文件
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -801,6 +805,21 @@ mod tests {
         assert!(args.write_meta_json);
         assert!(args.auto_subtitle_fix);
         assert!(args.use_system_proxy);
+        // 默认使用 concat demuxer，除非显式指定 concat 协议
+        assert!(!args.use_ffmpeg_concat_protocol);
+        let compat_args = Args::parse_from(["m3u8dl", "file.m3u8", "--use-ffmpeg-concat-demuxer"]);
+        assert!(compat_args.use_ffmpeg_concat_demuxer);
+        assert!(!compat_args.use_ffmpeg_concat_protocol);
+        let protocol_args =
+            Args::parse_from(["m3u8dl", "file.m3u8", "--use-ffmpeg-concat-protocol"]);
+        assert!(protocol_args.use_ffmpeg_concat_protocol);
+        assert!(Args::try_parse_from([
+            "m3u8dl",
+            "file.m3u8",
+            "--use-ffmpeg-concat-demuxer",
+            "--use-ffmpeg-concat-protocol"
+        ])
+        .is_err());
         assert_eq!(args.download_retry_count, 3);
         assert_eq!(args.http_request_timeout, 100);
     }

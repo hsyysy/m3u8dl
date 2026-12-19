@@ -128,10 +128,8 @@ impl StreamMerger {
         }
     }
 
-    /// 二进制合并
-    async fn binary_merge_files(&self, input_files: &[PathBuf], output: &Path) -> Result<()> {
-        info!("使用二进制合并: {} 个文件", input_files.len());
-
+    /// 按字节顺序拼接文件（不额外校验或记录最终输出日志）
+    async fn concatenate_files(&self, input_files: &[PathBuf], output: &Path) -> Result<()> {
         // 确保输出目录存在
         if let Some(parent) = output.parent() {
             tokio::fs::create_dir_all(parent)
@@ -160,10 +158,86 @@ impl StreamMerger {
         tokio::io::AsyncWriteExt::flush(&mut output_file)
             .await
             .map_err(|e| anyhow!("刷新文件失败: {}", e))?;
-        drop(output_file);
+        Ok(())
+    }
 
+    /// 二进制合并
+    async fn binary_merge_files(&self, input_files: &[PathBuf], output: &Path) -> Result<()> {
+        info!("使用二进制合并: {} 个文件", input_files.len());
+        self.concatenate_files(input_files, output).await?;
         validate_merge_output(output).await?;
         info!("二进制合并完成: {}", output.display());
+        Ok(())
+    }
+
+    /// 将输入分片按字节顺序拼接为唯一临时文件，再交给 FFmpeg 无损重封装。
+    /// 用于连续 TS 分片或单初始化段 fMP4，既避免 concat 协议命令行长度超限，
+    /// 又避免 concat demuxer 对分片时间戳/时长重新累加造成的异常。
+    pub async fn merge_sequential_remux(
+        &self,
+        input_files: &[PathBuf],
+        output: &Path,
+    ) -> Result<()> {
+        if input_files.is_empty() {
+            return Err(anyhow!("没有可合并的文件"));
+        }
+        if let Some(parent) = output.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| anyhow!("创建输出目录失败: {}", e))?;
+        }
+        // 单个完整文件直接复制，避免无意义重封装及默认轨道筛选导致轨道丢失
+        if input_files.len() == 1 {
+            tokio::fs::copy(&input_files[0], output)
+                .await
+                .map_err(|e| anyhow!("复制文件失败: {}", e))?;
+            validate_merge_output(output).await?;
+            info!("单文件直接复制: {}", output.display());
+            return Ok(());
+        }
+
+        let ffmpeg = self.find_ffmpeg()?;
+        info!("使用FFmpeg顺序重封装合并: {} 个文件", input_files.len());
+
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("ts")
+            .to_string();
+        let temp_file = tempfile::Builder::new()
+            .prefix(".m3u8dl-concat-")
+            .suffix(&format!(".{}", ext))
+            .tempfile_in(parent)
+            .map_err(|e| anyhow!("创建顺序拼接临时文件失败: {}", e))?;
+        let temp_path = temp_file.into_temp_path();
+        let temp_path_buf = temp_path.to_path_buf();
+
+        self.concatenate_files(input_files, &temp_path_buf).await?;
+        validate_nonempty_output(&temp_path_buf).await?;
+
+        let status = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&temp_path_buf)
+            // 显式映射所有兼容轨道，避免 FFmpeg 自动选择时丢失多音轨/字幕/数据轨
+            .args([
+                "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?", "-c", "copy",
+            ])
+            .arg(output)
+            .output()
+            .await
+            .map_err(|e| anyhow!("执行FFmpeg顺序重封装失败: {}", e))?;
+        if !status.status.success() {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            error!("FFmpeg错误: {}", stderr);
+            return Err(anyhow!("FFmpeg顺序重封装失败"));
+        }
+        validate_merge_output(output).await?;
+        self.validate_media_streams(&ffmpeg, output).await?;
+        info!("FFmpeg顺序重封装合并完成: {}", output.display());
         Ok(())
     }
 
@@ -227,8 +301,9 @@ impl StreamMerger {
         let status = tokio::process::Command::new(ffmpeg)
             .arg("-i")
             .arg(&concat_url)
-            .arg("-c")
-            .arg("copy")
+            .args([
+                "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?", "-c", "copy",
+            ])
             .arg("-y")
             .arg(output)
             .output()
@@ -241,6 +316,7 @@ impl StreamMerger {
             return Err(anyhow!("FFmpeg合并失败"));
         }
         validate_merge_output(output).await?;
+        self.validate_media_streams(ffmpeg, output).await?;
 
         info!("FFmpeg concat协议合并完成: {}", output.display());
         Ok(())
@@ -301,8 +377,9 @@ impl StreamMerger {
             .arg("0")
             .arg("-i")
             .arg(&list_path)
-            .arg("-c")
-            .arg("copy")
+            .args([
+                "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?", "-c", "copy",
+            ])
             .arg("-y")
             .arg(output)
             .output()
@@ -316,6 +393,7 @@ impl StreamMerger {
             return Err(anyhow!("FFmpeg合并失败"));
         }
         validate_merge_output(output).await?;
+        self.validate_media_streams(ffmpeg, output).await?;
 
         info!("FFmpeg concat demuxer合并完成: {}", output.display());
         Ok(())
@@ -839,6 +917,40 @@ impl StreamMerger {
             return None;
         }
         Some(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    }
+
+    /// 校验合并输出至少包含一条有效媒体轨道（ffprobe 可用时）
+    async fn validate_media_streams(&self, ffmpeg: &Path, output: &Path) -> Result<()> {
+        let Some(ffprobe) = self.find_ffprobe(ffmpeg) else {
+            warn!("未找到ffprobe，跳过合并输出轨道有效性校验");
+            return Ok(());
+        };
+        let probe = tokio::process::Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(output)
+            .output()
+            .await
+            .map_err(|e| anyhow!("执行ffprobe校验合并输出失败: {}", e))?;
+        if !probe.status.success() {
+            let _ = tokio::fs::remove_file(output).await;
+            return Err(anyhow!(
+                "合并输出媒体校验失败: {}",
+                String::from_utf8_lossy(&probe.stderr).trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&probe.stdout);
+        if text.lines().all(|line| line.trim().is_empty()) {
+            let _ = tokio::fs::remove_file(output).await;
+            return Err(anyhow!("合并输出不包含任何有效媒体轨道"));
+        }
+        Ok(())
     }
 
     /// 尝试查找与 FFmpeg 同目录或系统 PATH 中的 ffprobe

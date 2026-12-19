@@ -2357,9 +2357,13 @@ impl Downloader {
 
         info!("开始合并流...");
 
+        // 显式参数模式：demuxer / protocol 互斥；默认采用安全顺序合并策略
+        let explicit_demuxer = self.args.use_ffmpeg_concat_demuxer;
+        let explicit_protocol = self.args.use_ffmpeg_concat_protocol;
+        let use_smart_default = !explicit_demuxer && !explicit_protocol && !self.args.binary_merge;
         let merger = StreamMerger::new(
             self.args.ffmpeg_binary_path.clone(),
-            self.args.use_ffmpeg_concat_demuxer,
+            explicit_demuxer,
             self.args.binary_merge,
         );
 
@@ -2439,6 +2443,7 @@ impl Downloader {
             let mut media_file_count = 0usize;
             let mut multi_init_parts: Option<Vec<PathBuf>> = None;
             let mut expected_duration: f64 = 0.0;
+            let mut single_init_stream = false;
 
             if let Some(ref playlist) = stream.playlist {
                 expected_duration = expected_stream_duration(playlist);
@@ -2696,6 +2701,7 @@ impl Downloader {
                             .join(format!("part_{}", first_part_idx))
                             .join("init.mp4");
                         if init_path.exists() {
+                            single_init_stream = true;
                             segment_files.push(init_path);
                         } else {
                             cleanup_pending_placeholders(&output_paths, idx).await;
@@ -2777,6 +2783,20 @@ impl Downloader {
             }
 
             let merge_result: Result<()> = async {
+                if !self.args.binary_merge && single_init_stream {
+                    // 单初始化段 fMP4 强制走顺序重封装：先字节组装，再由 FFmpeg
+                    // 无损重封装并重置时间戳；显式 demuxer/protocol 也不使用
+                    // 无法处理 init+moof 分离输入的路径
+                    return merger
+                        .merge_sequential_remux(&segment_files, &output_path)
+                        .await;
+                }
+                if use_smart_default {
+                    // 连续 TS：字节顺序拼接后交给 FFmpeg 重封装
+                    return merger
+                        .merge_sequential_remux(&segment_files, &output_path)
+                        .await;
+                }
                 if let Err(e) = merger.merge_ts(&segment_files, &output_path).await {
                     if self.args.binary_merge {
                         return Err(e);
@@ -11118,5 +11138,400 @@ video.m3u8\n",
             .parse()
             .unwrap();
         assert!(audio_duration > 3.5, "audio duration={}", audio_duration);
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_hls_ts_default_merge_preserves_duration() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "60",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "20",
+                "-keyint_min",
+                "20",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-f",
+                "hls",
+                "-hls_time",
+                "2",
+                "-hls_list_size",
+                "0",
+                "-hls_segment_filename",
+                media.join("seg%03d.ts").to_str().unwrap(),
+            ])
+            .arg(media.join("index.m3u8"))
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let segment_count = std::fs::read_dir(&media)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("seg"))
+            .count();
+        assert_eq!(segment_count, 30);
+
+        let run_mode = |mode: &'static str, extra: Vec<&'static str>| {
+            let manifest = media.join("index.m3u8");
+            let root = root.to_path_buf();
+            async move {
+                let out = root.join(format!("out_{}", mode));
+                let mut argv = vec![
+                    "m3u8dl".to_string(),
+                    manifest.to_str().unwrap().to_string(),
+                    "--auto-select".to_string(),
+                    "--use-system-proxy".to_string(),
+                    "false".to_string(),
+                    "--save-dir".to_string(),
+                    out.to_str().unwrap().to_string(),
+                    "--tmp-dir".to_string(),
+                    root.join(format!("tmp_{}", mode))
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                    "--write-meta-json".to_string(),
+                    "false".to_string(),
+                    "--no-log".to_string(),
+                ];
+                argv.extend(extra.into_iter().map(str::to_string));
+                let args = Args::parse_from(argv);
+                Downloader::new(args).await.unwrap().run().await.unwrap();
+                out.join("index.ts")
+            }
+        };
+
+        for (mode, extra) in [
+            ("default", vec![]),
+            ("protocol", vec!["--use-ffmpeg-concat-protocol"]),
+        ] {
+            let output = run_mode(mode, extra).await;
+            assert!(output.exists(), "{}: 缺少输出 {}", mode, output.display());
+            let duration_probe = tokio::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&output)
+                .output()
+                .await
+                .unwrap();
+            let duration: f64 = String::from_utf8_lossy(&duration_probe.stdout)
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                (duration - 60.0).abs() < 0.3,
+                "{}: 合并后时长异常 {}",
+                mode,
+                duration
+            );
+            let frames_probe = tokio::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-count_frames",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&output)
+                .output()
+                .await
+                .unwrap();
+            let frames: usize = String::from_utf8_lossy(&frames_probe.stdout)
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(frames, 600, "{}: 帧数异常", mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_hls_fmp4_range_default_resets_timestamps() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (label, bf, extra) in [
+            ("default_bf0", "0", Vec::<&str>::new()),
+            ("default_bf3", "3", Vec::<&str>::new()),
+            ("demuxer_bf3", "3", vec!["--use-ffmpeg-concat-demuxer"]),
+        ] {
+            let media = root.join(format!("media_{}", label));
+            std::fs::create_dir_all(&media).unwrap();
+            let status = tokio::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=10",
+                    "-t",
+                    "10",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-g",
+                    "20",
+                    "-keyint_min",
+                    "20",
+                    "-bf",
+                    bf,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    "2",
+                    "-hls_list_size",
+                    "0",
+                    "-hls_segment_type",
+                    "fmp4",
+                    "-hls_fmp4_init_filename",
+                    "init.mp4",
+                    "-hls_segment_filename",
+                    media.join("seg%03d.m4s").to_str().unwrap(),
+                ])
+                .arg(media.join("index.m3u8"))
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+
+            let out = root.join(format!("out_{}", label));
+            let mut argv = vec![
+                "m3u8dl".to_string(),
+                media.join("index.m3u8").to_str().unwrap().to_string(),
+                "--auto-select".to_string(),
+                "--custom-range".to_string(),
+                "3-4".to_string(),
+                "--save-dir".to_string(),
+                out.to_str().unwrap().to_string(),
+                "--tmp-dir".to_string(),
+                root.join(format!("tmp_{}", label))
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                "--write-meta-json".to_string(),
+                "false".to_string(),
+                "--no-log".to_string(),
+            ];
+            argv.extend(extra.into_iter().map(str::to_string));
+            let args = Args::parse_from(argv);
+            Downloader::new(args).await.unwrap().run().await.unwrap();
+            let output = out.join("index.mp4");
+            assert!(output.exists(), "{}: 缺少输出 {}", label, output.display());
+            let probe = tokio::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=start_time,duration",
+                    "-show_entries",
+                    "stream=nb_frames",
+                    "-select_streams",
+                    "v:0",
+                    "-of",
+                    "json",
+                ])
+                .arg(&output)
+                .output()
+                .await
+                .unwrap();
+            assert!(probe.status.success(), "{}: ffprobe 无法识别输出", label);
+            let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+            let start: f64 = json["format"]["start_time"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let duration: f64 = json["format"]["duration"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let frames: usize = json["streams"][0]["nb_frames"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                start.abs() < 0.05,
+                "{}: fMP4 范围合并起始时间未归零: {}",
+                label,
+                start
+            );
+            assert!(
+                (duration - 4.0).abs() < 0.15,
+                "{}: fMP4 范围合并时长异常: {}",
+                label,
+                duration
+            );
+            assert_eq!(frames, 40, "{}", label);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_hls_multiple_audio_tracks_preserved() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000",
+                "-t",
+                "2",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "10",
+                "-keyint_min",
+                "10",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-segment_format",
+                "mpegts",
+                media.join("seg%03d.ts").to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let single_playlist = media.join("single.m3u8");
+        std::fs::write(
+            &single_playlist,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg000.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        let multi_playlist = media.join("multi.m3u8");
+        std::fs::write(
+            &multi_playlist,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg000.ts\n#EXTINF:1,\nseg001.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+
+        for (name, manifest) in [("single", &single_playlist), ("multi", &multi_playlist)] {
+            for (mode, extra) in [
+                ("default", Vec::<&str>::new()),
+                ("protocol", vec!["--use-ffmpeg-concat-protocol"]),
+                ("demuxer", vec!["--use-ffmpeg-concat-demuxer"]),
+            ] {
+                let tag = format!("{}_{}", name, mode);
+                let out = root.join(format!("out_{}", tag));
+                let mut argv = vec![
+                    "m3u8dl".to_string(),
+                    manifest.to_str().unwrap().to_string(),
+                    "--auto-select".to_string(),
+                    "--use-system-proxy".to_string(),
+                    "false".to_string(),
+                    "--save-dir".to_string(),
+                    out.to_str().unwrap().to_string(),
+                    "--tmp-dir".to_string(),
+                    root.join(format!("tmp_{}", tag))
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                    "--write-meta-json".to_string(),
+                    "false".to_string(),
+                    "--no-log".to_string(),
+                ];
+                argv.extend(extra.into_iter().map(str::to_string));
+                let args = Args::parse_from(argv);
+                Downloader::new(args).await.unwrap().run().await.unwrap();
+                let output = out.join(format!("{}.ts", name));
+                assert!(output.exists(), "{}: 缺少输出 {}", tag, output.display());
+                let probe = tokio::process::Command::new("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(&output)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(probe.status.success(), "{}: ffprobe 无法识别输出", tag);
+                let text = String::from_utf8_lossy(&probe.stdout);
+                let video = text.lines().filter(|l| l.trim() == "video").count();
+                let audio = text.lines().filter(|l| l.trim() == "audio").count();
+                assert_eq!(video, 1, "{}: {}", tag, text);
+                assert_eq!(audio, 2, "{}: 多音轨丢失: {}", tag, text);
+            }
+        }
     }
 }
