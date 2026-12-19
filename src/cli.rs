@@ -216,7 +216,7 @@ pub struct Args {
     #[arg(long)]
     pub binary_merge: bool,
 
-    /// 显式使用FFmpeg concat demuxer合并（与 --use-ffmpeg-concat-protocol 互斥）
+    /// 显式使用FFmpeg concat demuxer合并（与 --use-ffmpeg-concat-protocol 互斥；注意：连续 TS 分片可能出现时间轴/时长偏差）
     #[arg(long, conflicts_with = "use_ffmpeg_concat_protocol")]
     pub use_ffmpeg_concat_demuxer: bool,
 
