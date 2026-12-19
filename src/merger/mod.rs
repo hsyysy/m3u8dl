@@ -28,26 +28,39 @@ async fn validate_merge_output(output: &Path) -> Result<()> {
 /// 单个媒体轨道的 ffprobe 探测信息
 #[derive(Debug, Clone)]
 pub struct MediaStreamProbe {
+    /// 文件内的原始绝对 stream index（供 FFmpeg -map 显式映射）
+    pub index: usize,
     pub codec_type: String,
     pub stable_key: String,
     pub time_base: Option<String>,
+    /// 轨道语言标签（统一小写）
+    pub language: Option<String>,
 }
 
-/// 媒体文件的轨道探测信息
+impl MediaStreamProbe {
+    /// 判断两条轨道是否为同一逻辑轨道（轨道类型、编码参数、语言标签均一致）
+    pub fn same_track_identity(&self, other: &Self) -> bool {
+        self.codec_type == other.codec_type
+            && self.stable_key == other.stable_key
+            && self.language == other.language
+    }
+}
+
+/// 媒体文件的轨道探测信息（保持文件内原始轨道顺序）
 #[derive(Debug, Clone)]
 pub struct MediaProbeInfo {
     pub streams: Vec<MediaStreamProbe>,
 }
 
 impl MediaProbeInfo {
-    /// 轨道结构、编码与关键参数（不含 time_base）是否一致
+    /// 轨道数量、顺序、结构与编码参数（不含 time_base）是否一致
     pub fn content_matches(&self, other: &Self) -> bool {
         self.streams.len() == other.streams.len()
             && self
                 .streams
                 .iter()
                 .zip(&other.streams)
-                .all(|(a, b)| a.codec_type == b.codec_type && a.stable_key == b.stable_key)
+                .all(|(a, b)| a.same_track_identity(b))
     }
 
     pub fn time_bases_match(&self, other: &Self) -> bool {
@@ -411,7 +424,7 @@ impl StreamMerger {
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,channels,sample_rate,channel_layout,time_base",
+                "stream=codec_type,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,channels,sample_rate,channel_layout,time_base:stream_tags=language",
                 "-of",
                 "json",
             ])
@@ -445,10 +458,22 @@ impl StreamMerger {
             "channel_layout",
         ];
         let mut probed_streams = Vec::new();
-        for stream in streams {
+        for (position, stream) in streams.iter().enumerate() {
             let Some(obj) = stream.as_object() else {
                 continue;
             };
+            let stream_index = obj
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(position);
+            let language = obj
+                .get("tags")
+                .and_then(|v| v.as_object())
+                .and_then(|tags| tags.get("language"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
             let mut fields = Vec::new();
             for key in keys {
                 if let Some(value) = obj.get(key) {
@@ -474,19 +499,16 @@ impl StreamMerger {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             probed_streams.push(MediaStreamProbe {
+                index: stream_index,
                 codec_type,
                 stable_key: fields.join(","),
                 time_base,
+                language,
             });
         }
         if probed_streams.is_empty() {
             return Err(anyhow!("ffprobe未解析到任何媒体轨道"));
         }
-        probed_streams.sort_by(|a, b| {
-            a.codec_type
-                .cmp(&b.codec_type)
-                .then_with(|| a.stable_key.cmp(&b.stable_key))
-        });
         Ok(Some(MediaProbeInfo {
             streams: probed_streams,
         }))
@@ -502,6 +524,18 @@ impl StreamMerger {
         output: &Path,
         video_timescale: Option<u64>,
     ) -> Result<()> {
+        self.normalize_media_part_with_map(input, output, video_timescale, None)
+            .await
+    }
+
+    /// 使用指定流映射无损重新封装；stream_map 为按输出顺序排列的输入绝对 stream index
+    pub async fn normalize_media_part_with_map(
+        &self,
+        input: &Path,
+        output: &Path,
+        video_timescale: Option<u64>,
+        stream_map: Option<&[usize]>,
+    ) -> Result<()> {
         let ffmpeg = self.find_ffmpeg()?;
         if let Some(parent) = output.parent() {
             tokio::fs::create_dir_all(parent)
@@ -509,18 +543,18 @@ impl StreamMerger {
                 .map_err(|e| anyhow!("创建输出目录失败: {}", e))?;
         }
         let mut command = tokio::process::Command::new(&ffmpeg);
-        command.args(["-v", "error", "-y", "-i"]).arg(input).args([
-            "-map",
-            "0:v?",
-            "-map",
-            "0:a?",
-            "-map",
-            "0:s?",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-        ]);
+        command.args(["-v", "error", "-y", "-i"]).arg(input);
+        match stream_map {
+            Some(map) if !map.is_empty() => {
+                for index in map {
+                    command.arg("-map").arg(format!("0:{}", index));
+                }
+            }
+            _ => {
+                command.args(["-map", "0:v?", "-map", "0:a?", "-map", "0:s?"]);
+            }
+        }
+        command.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
         if let Some(timescale) = video_timescale {
             command
                 .arg("-video_track_timescale")

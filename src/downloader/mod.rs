@@ -2735,6 +2735,12 @@ impl Downloader {
                 return Err(anyhow!("流 {} 没有可合并的媒体分片", idx + 1));
             }
 
+            let independent_mp4_containers = if !self.args.binary_merge && !single_init_stream {
+                files_are_independent_mp4_containers(&segment_files).await
+            } else {
+                false
+            };
+
             let output_path = output_paths[idx].clone();
 
             info!("合并流 {} -> {}", idx + 1, output_path.display());
@@ -2783,6 +2789,184 @@ impl Downloader {
             }
 
             let merge_result: Result<()> = async {
+                // 多个独立完整 MP4/M4A 容器需要先探测轨道兼容性并统一时间基，
+                // 再使用 concat demuxer 拼接，最后校验实际输出时长
+                if !self.args.binary_merge && independent_mp4_containers {
+                    let probe_merger =
+                        StreamMerger::new(self.args.ffmpeg_binary_path.clone(), false, false);
+                    let mut probes = Vec::with_capacity(segment_files.len());
+                    for part_file in &segment_files {
+                        match probe_merger.probe_media_info(part_file).await {
+                            Ok(Some(info)) => probes.push(info),
+                            Ok(None) => {
+                                return Err(anyhow!(
+                                    "缺少ffprobe，无法验证完整 MP4/M4A 分片拼接的兼容性"
+                                ));
+                            }
+                            Err(e) => {
+                                return Err(anyhow!(
+                                    "完整 MP4/M4A 分片兼容性校验失败: {}",
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                    let original_first = probes[0].clone();
+                    // 以首个分片的轨道顺序为目标，为每个分片生成显式 FFmpeg stream 映射。
+                    // 轨道顺序变化但语言/编码标签可唯一匹配时重排；无法可靠匹配时拒绝合并。
+                    let mut stream_maps: Vec<Vec<usize>> = Vec::with_capacity(probes.len());
+                    stream_maps.push(
+                        original_first
+                            .streams
+                            .iter()
+                            .map(|stream| stream.index)
+                            .collect(),
+                    );
+                    for (i, probe) in probes.iter().enumerate().skip(1) {
+                        if probe.streams.len() != original_first.streams.len() {
+                            return Err(anyhow!(
+                                "完整 MP4/M4A 分片轨道数量或编码参数不兼容（第 {} 个分片轨道数量与第 1 个不一致），拒绝合并",
+                                i + 1
+                            ));
+                        }
+                        let positional_match = original_first
+                            .streams
+                            .iter()
+                            .zip(&probe.streams)
+                            .all(|(target, candidate)| target.same_track_identity(candidate));
+                        if positional_match {
+                            // 顺序完全一致时直接按位置映射（允许无语言标签的多个同参数轨道）
+                            stream_maps.push(
+                                probe.streams.iter().map(|stream| stream.index).collect(),
+                            );
+                            continue;
+                        }
+                        let mut mapping = Vec::with_capacity(original_first.streams.len());
+                        let mut used_positions = HashSet::new();
+                        for (target_pos, target) in original_first.streams.iter().enumerate() {
+                            let matches: Vec<usize> = probe
+                                .streams
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, candidate)| target.same_track_identity(candidate))
+                                .map(|(pos, _)| pos)
+                                .collect();
+                            if matches.len() != 1 {
+                                return Err(anyhow!(
+                                    "完整 MP4/M4A 分片轨道参数或顺序不兼容（第 {} 个分片第 {} 条轨道无法可靠匹配），拒绝合并",
+                                    i + 1,
+                                    target_pos + 1
+                                ));
+                            }
+                            let pos = matches[0];
+                            if !used_positions.insert(pos) {
+                                return Err(anyhow!(
+                                    "完整 MP4/M4A 分片轨道顺序不兼容（第 {} 个分片存在重复匹配），拒绝合并",
+                                    i + 1
+                                ));
+                            }
+                            mapping.push(probe.streams[pos].index);
+                        }
+                        stream_maps.push(mapping);
+                    }
+
+                    let ext = output_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("mp4")
+                        .to_string();
+                    let target_timescale = original_first.video_timescale();
+                    let mut normalized_parts = Vec::with_capacity(segment_files.len());
+                    let mut normalized_probe: Option<crate::merger::MediaProbeInfo> = None;
+                    let mut assembled_duration = 0.0f64;
+                    for (i, part_file) in segment_files.iter().enumerate() {
+                        let normalized =
+                            stream_dir.join(format!("normalized_part_{}.{}", i, ext));
+                        if let Err(e) = probe_merger
+                            .normalize_media_part_with_map(
+                                part_file,
+                                &normalized,
+                                target_timescale,
+                                Some(&stream_maps[i]),
+                            )
+                            .await
+                        {
+                            return Err(anyhow!(
+                                "规范化完整 MP4/M4A 分片失败（无法统一时间基/起始时间轴）: {}",
+                                e
+                            ));
+                        }
+                        let info = match probe_merger.probe_media_info(&normalized).await {
+                            Ok(Some(info)) => info,
+                            Ok(None) => {
+                                return Err(anyhow!("缺少ffprobe，无法验证规范化后的媒体分片"));
+                            }
+                            Err(e) => {
+                                return Err(anyhow!("规范化后ffprobe校验失败: {}", e));
+                            }
+                        };
+                        if !original_first.content_matches(&info) {
+                            return Err(anyhow!("规范化后媒体轨道参数发生变化，拒绝合并"));
+                        }
+                        if let Some(ref expected) = normalized_probe {
+                            if !expected.content_matches(&info) || !expected.time_bases_match(&info)
+                            {
+                                return Err(anyhow!(
+                                    "完整 MP4/M4A 分片 time_base 不一致且无法无损统一，拒绝合并以免时间轴错误"
+                                ));
+                            }
+                        } else {
+                            normalized_probe = Some(info);
+                        }
+                        match probe_merger.probe_duration(&normalized).await {
+                            Ok(Some(duration)) => assembled_duration += duration,
+                            Ok(None) => {
+                                return Err(anyhow!("缺少ffprobe，无法读取规范化分片时长"));
+                            }
+                            Err(e) => {
+                                return Err(anyhow!("读取规范化分片时长失败: {}", e));
+                            }
+                        }
+                        normalized_parts.push(normalized);
+                    }
+                    let effective_expected = if expected_duration > 0.0 {
+                        expected_duration
+                    } else {
+                        assembled_duration
+                    };
+
+                    let demuxer_merger =
+                        StreamMerger::new(self.args.ffmpeg_binary_path.clone(), true, false);
+                    demuxer_merger
+                        .merge_ts(&normalized_parts, &output_path)
+                        .await?;
+                    if effective_expected > 0.0 {
+                        match probe_merger.probe_duration(&output_path).await {
+                            Ok(Some(actual)) => {
+                                let tolerance = (effective_expected * 0.15).max(0.5);
+                                if (actual - effective_expected).abs() > tolerance {
+                                    return Err(anyhow!(
+                                        "完整 MP4/M4A 分片合并输出时长异常: 预期 {:.3} 秒，实际 {:.3} 秒，已拒绝该输出",
+                                        effective_expected,
+                                        actual
+                                    ));
+                                }
+                            }
+                            Ok(None) => {
+                                return Err(anyhow!(
+                                    "缺少ffprobe，无法验证完整 MP4/M4A 分片合并输出时长"
+                                ));
+                            }
+                            Err(e) => {
+                                return Err(anyhow!(
+                                    "完整 MP4/M4A 分片合并输出时长校验失败: {}",
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 if !self.args.binary_merge && single_init_stream {
                     // 单初始化段 fMP4 强制走顺序重封装：先字节组装，再由 FFmpeg
                     // 无损重封装并重置时间戳；显式 demuxer/protocol 也不使用
@@ -3239,11 +3423,36 @@ impl Downloader {
             .as_deref()
             .unwrap_or("")
             .to_ascii_lowercase();
+        let has_media_init = stream
+            .playlist
+            .as_ref()
+            .map(|playlist| {
+                playlist.media_init.is_some()
+                    || playlist
+                        .media_parts
+                        .iter()
+                        .any(|part| part.media_init.is_some())
+            })
+            .unwrap_or(false);
         match stream.media_type {
             Some(MediaType::Audio) => match raw.as_str() {
                 "mp4" | "m4s" | "m4a" => "m4a".to_string(),
-                "" => "ts".to_string(),
-                other => other.to_string(),
+                "ts" | "m2ts" => "ts".to_string(),
+                // 空扩展名交由初始化段判断，避免把无扩展名 fMP4 误判为 TS
+                "" => {
+                    if has_media_init {
+                        "m4a".to_string()
+                    } else {
+                        "ts".to_string()
+                    }
+                }
+                "ac3" => "ac3".to_string(),
+                "ec3" | "eac3" => "eac3".to_string(),
+                "aac" | "mp3" | "ogg" | "oga" | "opus" | "flac" | "wav" | "webm" | "mkv"
+                | "mka" | "mov" | "3gp" => raw,
+                // 非标准伪装扩展名（如 .css/.jpg）按实际常见 HLS 容器回退
+                _ if has_media_init => "m4a".to_string(),
+                _ => "ts".to_string(),
             },
             Some(MediaType::Subtitles) => {
                 if self.args.auto_subtitle_fix {
@@ -3262,8 +3471,22 @@ impl Downloader {
             }
             _ => match raw.as_str() {
                 "mp4" | "m4s" | "m4a" | "m4v" => "mp4".to_string(),
-                "" => "ts".to_string(),
-                other => other.to_string(),
+                "ts" | "m2ts" => "ts".to_string(),
+                // 空扩展名交由初始化段判断，避免把无扩展名 fMP4 误判为 TS
+                "" => {
+                    if has_media_init {
+                        "mp4".to_string()
+                    } else {
+                        "ts".to_string()
+                    }
+                }
+                "ac3" => "ac3".to_string(),
+                "ec3" | "eac3" => "eac3".to_string(),
+                "mkv" | "webm" | "flv" | "mov" | "avi" | "3gp" | "aac" | "mp3" | "ogg" | "oga"
+                | "opus" | "flac" | "wav" | "mka" => raw,
+                // 非标准伪装扩展名（如 .css/.jpg）按实际常见 HLS 容器回退
+                _ if has_media_init => "mp4".to_string(),
+                _ => "ts".to_string(),
             },
         }
     }
@@ -3660,6 +3883,29 @@ fn compute_subtitle_media_intervals(
         output_cursor += (source_end - source_start).max(0.0);
     }
     Some(intervals)
+}
+
+/// 判断多个输入分片是否均为独立的完整 ISO BMFF (MP4/M4A) 文件
+async fn files_are_independent_mp4_containers(files: &[PathBuf]) -> bool {
+    use tokio::io::AsyncReadExt;
+    if files.len() < 2 {
+        return false;
+    }
+    for path in files {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(_) => return false,
+        };
+        let mut header = [0u8; 12];
+        if file.read_exact(&mut header).await.is_err() {
+            return false;
+        }
+        // 完整 MP4/M4A 文件以 ftyp box 开头；纯 TS/fMP4 moof 分片不会进入此分支
+        if &header[4..8] != b"ftyp" {
+            return false;
+        }
+    }
+    true
 }
 
 /// 合并相邻或重叠的裁剪区间
@@ -11256,15 +11502,14 @@ video.m3u8\n",
                 mode,
                 duration
             );
-            let frames_probe = tokio::process::Command::new("ffprobe")
+            let packets_probe = tokio::process::Command::new("ffprobe")
                 .args([
                     "-v",
                     "error",
-                    "-count_frames",
                     "-select_streams",
                     "v:0",
                     "-show_entries",
-                    "stream=nb_read_frames",
+                    "packet=pts_time",
                     "-of",
                     "csv=p=0",
                 ])
@@ -11272,10 +11517,11 @@ video.m3u8\n",
                 .output()
                 .await
                 .unwrap();
-            let frames: usize = String::from_utf8_lossy(&frames_probe.stdout)
-                .trim()
-                .parse()
-                .unwrap();
+            assert!(packets_probe.status.success());
+            let frames = String::from_utf8_lossy(&packets_probe.stdout)
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
             assert_eq!(frames, 600, "{}: 帧数异常", mode);
         }
     }
@@ -11458,27 +11704,25 @@ video.m3u8\n",
                 "-b:a",
                 "64k",
                 "-f",
-                "segment",
-                "-segment_time",
-                "1",
-                "-segment_format",
                 "mpegts",
-                media.join("seg%03d.ts").to_str().unwrap(),
+                media.join("base.ts").to_str().unwrap(),
             ])
             .status()
             .await
             .unwrap();
         assert!(status.success());
+        std::fs::copy(media.join("base.ts"), media.join("seg000.ts")).unwrap();
+        std::fs::copy(media.join("base.ts"), media.join("seg001.ts")).unwrap();
         let single_playlist = media.join("single.m3u8");
         std::fs::write(
             &single_playlist,
-            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg000.ts\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg000.ts\n#EXT-X-ENDLIST\n",
         )
         .unwrap();
         let multi_playlist = media.join("multi.m3u8");
         std::fs::write(
             &multi_playlist,
-            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg000.ts\n#EXTINF:1,\nseg001.ts\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg000.ts\n#EXTINF:2,\nseg001.ts\n#EXT-X-ENDLIST\n",
         )
         .unwrap();
 
@@ -11532,6 +11776,724 @@ video.m3u8\n",
                 assert_eq!(video, 1, "{}: {}", tag, text);
                 assert_eq!(audio, 2, "{}: 多音轨丢失: {}", tag, text);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hls_disguised_segment_extension_uses_standard_output_extension() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "10",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-f",
+                "hls",
+                "-hls_time",
+                "1",
+                "-hls_list_size",
+                "0",
+                "-hls_segment_filename",
+                media.join("seg%d.ts").to_str().unwrap(),
+            ])
+            .arg(media.join("source.m3u8"))
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let mut segment_names = Vec::new();
+        for entry in std::fs::read_dir(&media).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("seg") && name.ends_with(".ts") {
+                segment_names.push(name);
+            }
+        }
+        segment_names.sort();
+        for name in &segment_names {
+            let css = format!("{}.css", name.trim_end_matches(".ts"));
+            std::fs::rename(media.join(name), media.join(&css)).unwrap();
+        }
+        let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+        for name in &segment_names {
+            playlist.push_str(&format!(
+                "#EXTINF:1,\n{}.css\n",
+                name.trim_end_matches(".ts")
+            ));
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        std::fs::write(media.join("index.m3u8"), playlist).unwrap();
+
+        let out = root.join("out");
+        let args = Args::parse_from([
+            "m3u8dl",
+            media.join("index.m3u8").to_str().unwrap(),
+            "--auto-select",
+            "--use-system-proxy",
+            "false",
+            "--save-dir",
+            out.to_str().unwrap(),
+            "--tmp-dir",
+            root.join("tmp").to_str().unwrap(),
+            "--write-meta-json",
+            "false",
+            "--no-log",
+        ]);
+        Downloader::new(args).await.unwrap().run().await.unwrap();
+        assert!(
+            !out.join("index.css").exists(),
+            "不应输出无法被FFmpeg识别的 .css 扩展名"
+        );
+        let output = out.join("index.ts");
+        assert!(output.exists(), "缺少输出 {}", output.display());
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success(), "ffprobe 无法识别输出");
+        let text = String::from_utf8_lossy(&probe.stdout);
+        assert!(text.contains("video") && text.contains("audio"), "{}", text);
+    }
+
+    #[tokio::test]
+    async fn test_stream_extension_preserves_known_formats_and_handles_empty_with_init() {
+        use crate::entity::{MediaPart, MediaSegment, Playlist};
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "m3u8dl",
+            "dummy",
+            "--use-system-proxy",
+            "false",
+            "--save-dir",
+            dir.path().to_str().unwrap(),
+            "--tmp-dir",
+            dir.path().join("tmp").to_str().unwrap(),
+        ]);
+        let downloader = Downloader::new(args).await.unwrap();
+        let mk = |media_type: Option<MediaType>, extension: Option<&str>, with_init: bool| {
+            let mut stream = StreamSpec::new("u");
+            stream.media_type = media_type;
+            stream.extension = extension.map(|v| v.to_string());
+            if with_init {
+                let mut playlist = Playlist::new("u");
+                let mut part = MediaPart::new();
+                part.media_init = Some(MediaSegment::new(0, "init"));
+                playlist.add_media_part(part);
+                stream.playlist = Some(playlist);
+            }
+            stream
+        };
+        // 合法音频扩展名即使被解析为视频也保留
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Video), Some("aac"), false)),
+            "aac"
+        );
+        // DASH WebM 音频保留 webm
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Audio), Some("webm"), false)),
+            "webm"
+        );
+        // AC3 / E-AC3 保留并在 ec3 时规范化
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Audio), Some("ac3"), false)),
+            "ac3"
+        );
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Audio), Some("ec3"), false)),
+            "eac3"
+        );
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Audio), Some("eac3"), false)),
+            "eac3"
+        );
+        // M4A 被识别为音频时保持 m4a 输出
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Audio), Some("m4a"), false)),
+            "m4a"
+        );
+        // 伪装扩展名按容器回退
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Video), Some("css"), false)),
+            "ts"
+        );
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Video), Some("css"), true)),
+            "mp4"
+        );
+        // 无扩展名 fMP4 通过初始化段识别为 mp4/m4a
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Video), None, true)),
+            "mp4"
+        );
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Audio), None, true)),
+            "m4a"
+        );
+        assert_eq!(
+            downloader.stream_extension(&mk(Some(MediaType::Video), None, false)),
+            "ts"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_multiple_complete_m4a_segments_merge_without_loss() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        for (name, freq) in [("a.m4a", 440), ("b.m4a", 880)] {
+            let status = tokio::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={}:sample_rate=48000", freq),
+                    "-t",
+                    "2",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                ])
+                .arg(media.join(name))
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+        let manifest = media.join("audio.m3u8");
+        std::fs::write(
+            &manifest,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.m4a\n#EXTINF:2,\nb.m4a\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+
+        for (mode, extra) in [
+            ("default", Vec::<&str>::new()),
+            ("protocol", vec!["--use-ffmpeg-concat-protocol"]),
+        ] {
+            let out = root.join(format!("out_{}", mode));
+            let mut argv = vec![
+                "m3u8dl".to_string(),
+                manifest.to_str().unwrap().to_string(),
+                "--auto-select".to_string(),
+                "--use-system-proxy".to_string(),
+                "false".to_string(),
+                "--save-dir".to_string(),
+                out.to_str().unwrap().to_string(),
+                "--tmp-dir".to_string(),
+                root.join(format!("tmp_{}", mode))
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                "--write-meta-json".to_string(),
+                "false".to_string(),
+                "--no-log".to_string(),
+            ];
+            argv.extend(extra.into_iter().map(str::to_string));
+            let args = Args::parse_from(argv);
+            Downloader::new(args).await.unwrap().run().await.unwrap();
+            let output = out.join("audio.m4a");
+            assert!(output.exists(), "{}: 缺少输出 {}", mode, output.display());
+            let probe = tokio::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&output)
+                .output()
+                .await
+                .unwrap();
+            let duration: f64 = String::from_utf8_lossy(&probe.stdout)
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                (duration - 4.0).abs() < 0.2,
+                "{}: M4A 合并时长异常 {}",
+                mode,
+                duration
+            );
+            let pcm = tokio::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&output)
+                .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+                .output()
+                .await
+                .unwrap();
+            assert!(pcm.status.success());
+            let samples: Vec<i16> = pcm
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            let first = estimate_audio_frequency(&samples[4800..24000], 48000);
+            let second = estimate_audio_frequency(&samples[120000..168000], 48000);
+            assert!((first - 440.0).abs() < 40.0, "{}: first={}", mode, first);
+            assert!(
+                (second - 880.0).abs() < 60.0,
+                "{}: second={} (后续 M4A 分片丢失)",
+                mode,
+                second
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_complete_mp4_validates_tracks_and_normalizes_timebase() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+
+        // 两个 2 秒完整视频文件：H.264 与 MPEG-4 编码
+        for (name, codec) in [("h264.mp4", "libx264"), ("mpeg4.mp4", "mpeg4")] {
+            let status = tokio::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=10",
+                    "-t",
+                    "2",
+                    "-c:v",
+                    codec,
+                ])
+                .args(if codec == "libx264" {
+                    vec!["-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+                } else {
+                    vec!["-q:v", "5"]
+                })
+                .arg(media.join(name))
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+        // 纯视频与视频+音频（轨道结构不一致）
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                media.join("av.mp4").to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        // 相同编码参数但不同 video timescale
+        for (name, timescale) in [("tb1.mp4", "10240"), ("tb2.mp4", "90000")] {
+            let status = tokio::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=10",
+                    "-t",
+                    "2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-video_track_timescale",
+                    timescale,
+                ])
+                .arg(media.join(name))
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let write_playlist = |name: &str, first: &str, second: &str| -> std::path::PathBuf {
+            let path = media.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{}\n#EXTINF:2,\n{}\n#EXT-X-ENDLIST\n",
+                    first, second
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let incompatible_codec = write_playlist("codec.m3u8", "h264.mp4", "mpeg4.mp4");
+        let incompatible_tracks = write_playlist("tracks.m3u8", "h264.mp4", "av.mp4");
+        let different_timebase = write_playlist("timebase.m3u8", "tb1.mp4", "tb2.mp4");
+
+        let run = |manifest: std::path::PathBuf, tag: &'static str| {
+            let root = root.to_path_buf();
+            async move {
+                let out = root.join(format!("out_{}", tag));
+                let args = Args::parse_from([
+                    "m3u8dl",
+                    manifest.to_str().unwrap(),
+                    "--auto-select",
+                    "--use-system-proxy",
+                    "false",
+                    "--save-dir",
+                    out.to_str().unwrap(),
+                    "--tmp-dir",
+                    root.join(format!("tmp_{}", tag)).to_str().unwrap(),
+                    "--write-meta-json",
+                    "false",
+                    "--no-log",
+                ]);
+                let result = Downloader::new(args).await.unwrap().run().await;
+                (out, result)
+            }
+        };
+
+        let (out_codec, result) = run(incompatible_codec, "codec").await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("不兼容"), "{}", err);
+        assert!(!out_codec.join("codec.mp4").exists());
+
+        let (out_tracks, result) = run(incompatible_tracks, "tracks").await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("不兼容"), "{}", err);
+        assert!(!out_tracks.join("tracks.mp4").exists());
+
+        let (out_tb, result) = run(different_timebase, "timebase").await;
+        result.unwrap();
+        let output = out_tb.join("timebase.mp4");
+        assert!(output.exists(), "缺少输出 {}", output.display());
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-show_entries",
+                "stream=codec_type,time_base",
+                "-of",
+                "json",
+            ])
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let duration: f64 = json["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((duration - 4.0).abs() < 0.2, "duration={}", duration);
+        let frames_probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        let frames = String::from_utf8_lossy(&frames_probe.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert_eq!(frames, 40);
+        let decode = tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-f", "null", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            decode.status.success() && decode.stderr.is_empty(),
+            "解码失败: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_real_ffmpeg_complete_mp4_remaps_reordered_language_audio_tracks() {
+        use clap::Parser;
+        if which::which("ffmpeg").is_err() || which::which("ffprobe").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        // 第一段顺序: video, eng(440Hz), fra(880Hz)
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000",
+                "-t",
+                "2",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-metadata:s:a:1",
+                "language=fra",
+                media.join("seg1.mp4").to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        // 第二段交换音轨顺序: video, fra(880Hz), eng(440Hz)
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000",
+                "-t",
+                "2",
+                "-map",
+                "0:v",
+                "-map",
+                "2:a",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-metadata:s:a:0",
+                "language=fra",
+                "-metadata:s:a:1",
+                "language=eng",
+                media.join("seg2.mp4").to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let manifest = media.join("lang.m3u8");
+        std::fs::write(
+            &manifest,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg1.mp4\n#EXTINF:2,\nseg2.mp4\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        let out = root.join("out");
+        let args = Args::parse_from([
+            "m3u8dl",
+            manifest.to_str().unwrap(),
+            "--auto-select",
+            "--use-system-proxy",
+            "false",
+            "--save-dir",
+            out.to_str().unwrap(),
+            "--tmp-dir",
+            root.join("tmp").to_str().unwrap(),
+            "--write-meta-json",
+            "false",
+            "--no-log",
+        ]);
+        Downloader::new(args).await.unwrap().run().await.unwrap();
+        let output = out.join("lang.mp4");
+        assert!(output.exists(), "缺少输出 {}", output.display());
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type:stream_tags=language",
+                "-of",
+                "json",
+            ])
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(probe.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let streams = json["streams"].as_array().unwrap();
+        let mut languages = std::collections::HashMap::new();
+        for stream in streams {
+            if stream["codec_type"].as_str() == Some("audio") {
+                let idx = stream["index"].as_u64().unwrap();
+                let lang = stream["tags"]["language"].as_str().unwrap().to_string();
+                languages.insert(lang, idx);
+            }
+        }
+        assert!(
+            languages.contains_key("eng") && languages.contains_key("fra"),
+            "{:?}",
+            languages
+        );
+        for (language, expected_freq) in [("eng", 440.0), ("fra", 880.0)] {
+            let stream_index = languages[language];
+            let pcm = tokio::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&output)
+                .args([
+                    "-map",
+                    &format!("0:{}", stream_index),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "48000",
+                    "-f",
+                    "s16le",
+                    "-",
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(pcm.status.success());
+            let samples: Vec<i16> = pcm
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            let first = estimate_audio_frequency(&samples[4800..24000], 48000);
+            let second = estimate_audio_frequency(&samples[120000..168000], 48000);
+            assert!(
+                (first - expected_freq).abs() < 40.0,
+                "{} first={}",
+                language,
+                first
+            );
+            assert!(
+                (second - expected_freq).abs() < 60.0,
+                "{} second={} (音轨串轨)",
+                language,
+                second
+            );
         }
     }
 }

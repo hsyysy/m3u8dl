@@ -598,9 +598,14 @@ impl HlsExtractor {
                     .and_then(|s| infer_extension(&s.url))
             });
 
-        // 推断媒体类型：文本字幕分片直接识别为字幕，其余默认为视频
+        // 推断媒体类型：字幕/独立音频扩展名直接识别，其余默认为视频
         stream.media_type = Some(match stream.extension.as_deref() {
             Some("vtt" | "srt" | "ttml" | "xml") => MediaType::Subtitles,
+            Some(
+                "aac" | "mp3" | "flac" | "wav" | "ogg" | "oga" | "opus" | "mka" | "m4a" | "ac3"
+                | "ec3" | "eac3",
+            ) => MediaType::Audio,
+
             _ => MediaType::Video,
         });
 
@@ -675,7 +680,10 @@ fn infer_extension(url: &str) -> Option<String> {
     }
     Some(match ext.as_str() {
         "m3u8" | "m3u" | "mpd" | "ism" => return None,
-        "m4s" | "mp4" | "m4v" | "m4a" => "mp4".to_string(),
+        // 保留 m4a 供媒体类型判断使用，输出扩展名阶段再规范化
+        "m4a" => "m4a".to_string(),
+        "m4s" | "mp4" | "m4v" => "mp4".to_string(),
+        "ec3" | "eac3" => "eac3".to_string(),
         other => other.to_string(),
     })
 }
@@ -1066,5 +1074,32 @@ seg2.m4s
             playlist.media_init.as_ref().unwrap().url,
             "https://example.com/init1.mp4"
         );
+    }
+
+    #[test]
+    fn test_audio_only_playlist_extensions_detected_as_audio() {
+        let extractor = HlsExtractor::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (file, expected_extension) in [
+            ("a.m4a", "m4a"),
+            ("a.ac3", "ac3"),
+            ("a.ec3", "eac3"),
+            ("a.eac3", "eac3"),
+        ] {
+            let content = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{}\n#EXT-X-ENDLIST\n",
+                file
+            );
+            let streams = rt
+                .block_on(extractor.parse_media_playlist(&content, "https://example.com/"))
+                .unwrap();
+            assert_eq!(streams[0].media_type, Some(MediaType::Audio), "{}", file);
+            assert_eq!(
+                streams[0].extension.as_deref(),
+                Some(expected_extension),
+                "{}",
+                file
+            );
+        }
     }
 }
